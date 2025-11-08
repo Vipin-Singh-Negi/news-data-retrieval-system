@@ -27,6 +27,7 @@ func NewSearchHandler(orchestrator *services.SearchOrchestrator, log *logger.Log
 }
 
 // HandleSearch orchestrates the entire search flow
+// Supports both GET (RESTful with query params) and POST (legacy with JSON body)
 func (h *SearchHandler) HandleSearch(c *gin.Context) {
 	requestID := uuid.New().String()
 	loggerMap := map[string]string{
@@ -34,20 +35,44 @@ func (h *SearchHandler) HandleSearch(c *gin.Context) {
 		"client_ip":  c.ClientIP(),
 	}
 	logger := h.logger.WithFields(loggerMap)
-	logger.Log.Info("Incoming search request")
+	logger.Log.Info("Incoming search request", zap.String("method", c.Request.Method))
 
 	var clientReq models.SearchRequest
-	if err := c.ShouldBindJSON(&clientReq); err != nil {
-		logger.Log.Error("Failed to parse request body", zap.Error(err))
 
-		errResp := models.ClientErrorResponse{
-			Code:        "INVALID_REQUEST",
-			Message:     "Invalid request format",
-			Description: "Failed to parse JSON request body: " + err.Error(),
-			RequestID:   requestID,
+	// Support both GET and POST methods for REST compliance
+	if c.Request.Method == "GET" {
+		// RESTful GET with query parameters
+		clientReq.Query = c.DefaultQuery("q", c.Query("query"))
+		clientReq.Limit, _ = strconv.Atoi(c.DefaultQuery("limit", "0"))
+		clientReq.Offset, _ = strconv.Atoi(c.DefaultQuery("offset", "0"))
+		clientReq.Latitude, _ = strconv.ParseFloat(c.Query("lat"), 64)
+		clientReq.Longitude, _ = strconv.ParseFloat(c.Query("lng"), 64)
+
+		if clientReq.Query == "" {
+			logger.Log.Error("Missing required query parameter")
+			errResp := models.ClientErrorResponse{
+				Code:        "INVALID_REQUEST",
+				Message:     "Missing required parameter",
+				Description: "Query parameter 'q' or 'query' is required",
+				RequestID:   requestID,
+			}
+			c.JSON(http.StatusBadRequest, errResp)
+			return
 		}
-		c.JSON(http.StatusBadRequest, errResp)
-		return
+	} else {
+		// Legacy POST with JSON body
+		if err := c.ShouldBindJSON(&clientReq); err != nil {
+			logger.Log.Error("Failed to parse request body", zap.Error(err))
+
+			errResp := models.ClientErrorResponse{
+				Code:        "INVALID_REQUEST",
+				Message:     "Invalid request format",
+				Description: "Failed to parse JSON request body: " + err.Error(),
+				RequestID:   requestID,
+			}
+			c.JSON(http.StatusBadRequest, errResp)
+			return
+		}
 	}
 
 	// Set default pagination values from config

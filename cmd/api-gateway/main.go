@@ -84,11 +84,17 @@ func main() {
 
 	// Register routes
 	router.GET("/health", searchHandler.HandleHealth)
+	
+	// RESTful endpoints
+	router.GET("/api/v1/articles", searchHandler.HandleSearch) // RESTful: GET for retrieving resources
+	
+	// Legacy endpoint for backward compatibility
 	router.POST("/api/v1/search", searchHandler.HandleSearch)
 
 	log.Log.Info("API Gateway routes registered",
 		zap.String("health_check", "GET /health"),
-		zap.String("search_endpoint", "POST /api/v1/search"))
+		zap.String("articles_endpoint", "GET /api/v1/articles"),
+		zap.String("legacy_search_endpoint", "POST /api/v1/search"))
 
 	// Start server
 	port := os.Getenv("API_GATEWAY_PORT")

@@ -32,7 +32,6 @@ vendor/
 *.swp
 *.swo
 *~
-.DS_Store
 
 # Docker volumes (don't commit data)
 postgres_data/
@@ -43,7 +42,6 @@ ollama_data/
 
 # Backups
 backups/
-*.sql
 *.dump
 *.rdb
 
@@ -54,7 +52,6 @@ logs/
 # Build artifacts
 *.o
 *.a
-*.out
 
 # Temporary files
 tmp/
@@ -65,6 +62,5 @@ temp/
 Thumbs.db
 .DS_Store
 
-# Application specific
-/migrations/*.sql
-!migrations/schema.sql
+# Keep migrations - these should be tracked
+# migrations/ folder is tracked by default
