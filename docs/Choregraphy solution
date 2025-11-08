@@ -1,0 +1,369 @@
+
+CLIENT_REQUEST_DATA_STRUCT
+{
+    "user_query": string,
+    "location": {
+        "lat": float,
+        "lon": float
+    },
+    "offset": int,
+    "limit": int
+}
+
+CLIENT_RESPONSE_STRUCT
+{
+    "articles": [
+        {
+            "title": string,
+            "description": string,
+            "url": string,
+            "publication_date": string, //"2025-03-24T11:08:11"
+            "source_name": string,
+            "category": [string],
+            "relevance_score": float,
+            "llm-summary": string,
+            "latitude": float,
+            "longitude": float
+        }
+    ]
+}
+Service Name: External Gateway
+
+External Gateway has  API endpoint to accept client requests.
+API: /api/v1/news/request?query=Elon+Musk&location=Palo+Alto
+Query Params: 
+Method: GET
+
+Response Body:
+
+CLIENT_RESPONSE_STRUCT
+
+External Gateway service will be passed an instance id.
+Upon getting hit on a API endpoint, it will validate the request, create channel, store it in a in memory map, generate a unique requestId and it will produce event onto that particular
+partition of topic REQUEST_RECIEVED only. Also response will be consumed from the same partition on topic RESPONSE_RECIEVED.
+
+// It will also insert in Redis Json
+// key = "INCOMING_REQUEST"
+// store_path = "instance_id"."request_id"
+
+// and value is a Redis JSON
+// {
+//     "traceId": string,
+//     "timestamp": UNIXTIME,
+//     "expiry_time": UNIXTIME,
+//     "articles": [string], //article list
+//     "status": string, // PENDING, COMPLETED, EXPIRED
+//     "metadata": {
+//         "total_results": string,
+//         "query_used": string
+//     }
+// }
+
+// it will have TTL of expiry time
+
+// if in above API client make a request for page 2, it will check in redis if key is present or not for that request id.
+// if present, it will get article list 5 * (page number -1) to 5 * page number from article list, produce event on GENERATE_LLM_SUMMARY topic.
+
+
+it will be waiting on channel for response or timeout (timeout from config, say 30 seconds)
+
+Consumer will be with recent data what is missed during it was down is missed.
+- before processing any consumed event validate the expiry time of request, if less than current time discard the event.
+- if valid, process the response and send it back to client over the channel opened for that request id.
+- all client wait and response mapping is maintained in memory map.
+
+
+struct for event pushed on topic
+REQUEST_RECIEVED_EVENT_STRUCT
+{
+    "event_type" : string,
+                   "traceId" : string,
+                               "request_id" : string,
+                                              "request_data" : CLIENT_REQUEST_DATA_STRUCT,
+                                                               "timestamp" : UNIXTIME
+                                                                             "expiry_time" : UNIXTIME
+                                                                                             "partition_id" : string
+}
+
+struct for consume event
+RESPONSE_RECIEVED_EVENT_STRUCT
+{
+    "event_type" : string,
+                   "traceId" : string,
+                               "request_id" : string,
+                                              "response_data" : CLIENT_RESPONSE_DATA_STRUCT,
+                                                                "timestamp" : UNIXTIME
+                                                                              "partition_id" : string
+                                                                                                   metadata:
+    {
+        "total_results" : string,
+                          "query_used" : string
+    }
+}
+
+what happens if this service stop?
+other gateway will be pushing and consuming data from their assigned partition only, there must be no consumer rebalance
+every partition is on manual assignment.
+
+We can use Distributed config manager or redis for storing process id to partition id info
+
+What happens if this service restart?
+it will work normally
+
+
+=============================
+
+
+
+Service Name: Internal Gateway
+There will be a separate Internal Gateway Service which will be consuming data from REQUEST_RECIEVED Kafka topic and maintaining 
+internal Go map for request incoming, its time , partition etc.
+it is not manual partition assignment, it will be normal consumer group.
+
+In a go routine, it will consume data from topic "REQUEST_RECIEVED" with consumer group "INTERNAL_GATEWAY_CONSUMER_GROUP"
+The go map is like below
+map<gateway_id, map<request_id, REQUEST_RECIEVED_EVENT_STRUCT>>
+here gateway_id is same as partition_id in REQUEST_RECIEVED_EVENT_STRUCT
+
+Validation: 
+- expiry_time of request should not be less than or equal to current time, if yes discard the event.
+
+
+It will also have a go routine to consume from GATEWAY_RESTART Topic, if recieved any event lets suppose event is 
+GATEWAY_RESTART_EVENT_STRUCT
+{
+    "traceId": string,
+    "event_type": string,
+    "gateway_id": "P1",
+    "partition": "P1",
+    "restart_time": UNIXTIME
+}
+
+it will get all the request_ids of that gatewayid from internal map, push it in Kafka topic "SKIP_REQUEST". and then clear from the map only for 
+request id before restart_time.
+
+SKIP_REQUEST_EVENT_STRUCT
+{
+    "traceId": string,
+    "event_type": string,
+    "request_id": string,
+    "partition_id": string,
+    "skip_time": UNIXTIME,
+    "reason": string
+}
+
+It will also consume the data from kafka topic "RESPONSE_PREPARED" , get partition id from the event, clear the entry from map and push the data onto Kafka Topic "RESPONSE_RECIEVED"
+on same partition id.
+RESPONSE_PREPARED_EVENT_STRUCT
+{
+    "event_type": string,
+    "traceId": string,
+    "request_id": string,
+    "response_data": CLIENT_RESPONSE_DATA_STRUCT,
+    "timestamp": UNIXTIME
+    "partition_id": string
+}
+
+before pushing onto RESPONSE_RECIEVED topic it will validate if expiry time is not less than current time, if yes discard the event. 
+
+what happens if this service stop?
+it will stop consuming from all topics and lose the internal state.
+What happens if this service restart?
+It will reinitialize its internal state and start consuming from the last committed offset as it is in normal consumer group.
+
+
+=============================
+
+Service Name: LLM Bridge Service
+
+This service will be consuming data from topic "REQUEST_RECIEVED" with consumer group "LLM_BRIDGE_CONSUMER_GROUP"
+Validation: 
+- expiry_time of request should not be less than or equal to current time, if yes discard the event.
+- requestId is not present in skipped request map maintained in memory, if present discard the event.
+
+
+it will pick worker pool size from config and fan out request using go channels routine or wait groups. On each worker 
+
+it prepare a hash of userQuery, and check Redis:
+    key = "LLM_USER_QUERY_RESULTS" storepath = hash of user query
+if present get the data from redis 
+
+else
+    we send the request data and it make a request to LLM for 
+
+    Understand the nuances of a user's query, including their location.
+    Utilize an LLM to identify key entities, concepts, and the user's intent to refine data
+    and expect a JSON response from LLM on a concrete format.
+
+    LLM response format:
+    LLM_RESPONSE_DATA_STRUCT
+    {
+        "request_id": string, // this same sent to LLM as a part of request
+        "identified_entities": [string],
+        "user_intent": [string],
+        "api_selected": string, // one of CATEGORY, SOURCE, SEARCH, SCORE, NEARBY
+    }
+
+    insert the response in Redis with key as above TTL of 1 hour.
+
+After receiving response(redis / LLM) it will send it on a channel, wait group is now free to pick other task. another go routine will be listening on that channel and push the data
+ onto Kafka topic "ENTITIES_INTENT_READY" on same partition as REQUEST_RECIEVED topic for that request.
+retrieval.
+
+ENTITIES_INTENT__EVENT_STRUCT
+{
+    "event_type": string,
+    "traceId": string,
+    "request_id": string,
+    "llm_response_data": LLM_RESPONSE_DATA_STRUCT,
+    "timestamp": UNIXTIME
+    "partition_id": string
+}
+
+It will also consume data from topic "SKIP_REQUEST" with consumer group "LLM_BRIDGE_SKIP_CONSUMER_GROUP" and maintain a in memory map of skipped request ids
+ to skip processing them.
+
+What happens if this service stop?
+
+consumer rebalance will happen and another instance will pick the partitions and start processing from last committed offset.
+
+What happens if this service restart?
+It will reinitialize its internal state and start consuming from the last committed offset as it is in normal consumer group.
+
+it will have a separate routine to consume from topic "GENERATE_LLM_SUMMARY" with consumer group "LLM_BRIDGE_SUMMARY_CONSUMER_GROUP"
+
+similar to above it will do validation and have fan out worker pool to make request to LLM for summary generation.
+
+once generated it will push the data onto topic "LLM_SUMMARY_READY"
+
+=============================
+
+Service Name: News Retrieval Service
+it will consume data from topic "ENTITIES_INTENT_READY" with consumer group "NEWS_RETRIEVAL_CONSUMER_GROUP", it will 
+- validate expiry time and skip request map like above services
+- it will have a fan out logic to call  DUMMY_NEWS_QUERY_SERVICE with identified entities and user intent to get news articles.
+- once data is retrieved from DUMMY_NEWS_QUERY_SERVICE, it will push the data on to the topic "NEWS_ARTICLES_RETRIEVED" on "RANK_INIT" kafka
+
+
+What happens if this service stop?
+ consumer rebalance will happen and another instance will pick the partitions and start processing from last committed offset.
+What happens if this service restart?
+    It will reinitialize its internal state and start consuming from the last committed offset as it is in normal consumer group.
+
+
+
+=============================
+
+Service Name: News Enrichment Service
+it will consume data from topic "NEWS_ARTICLES_RETRIEVED" with consumer group "RANKING_SERVICE_CONSUMER_GROUP", it will 
+- validate expiry time and skip request map like above services
+- it gets article ids in request and use this to fetch articles from Redis,(fallback is DB using SP)
+- it uses below ranking logic to rank the articles based on different APIs called.
+
+Rank the articles for relevance to the user's query.
+- For "category", and "source" rank by publication date (most recent first).
+- For "score", rank by relevance score (highest first).
+- For "search", rank by a combination of relevance score and text matching score (how well the title/description matches the search query).
+- For "nearby", rank by distance from the user's location (closest first). 
+  You may use the Haversine formula or another appropriate method to calculate the
+  distance between two points given their latitude and longitude.
+
+After ranking it will pick top N articles (N from config) and check redis for news summary is present or not.
+if not present it will make a request to LLM to generate summary by pushing on GENERATE_LLM_SUMMARY topic with event structure
+GENERATE_LLM_SUMMARY_EVENT_STRUCT
+{
+    "event_type": string,
+    "traceId": string,
+    "request_id": string,
+    "article_id": string,
+    "article_content": NEWS_ARTICLE_CONTENT_STRUCT,
+    "timestamp": UNIXTIME,
+    "partition_id": string,
+    "expiry_time": UNIXTIME
+}
+
+Also in a separate go routine it will consume data from topic "LLM_SUMMARY_READY" with consumer group "NEWS_ENRICHMENT_LLM_SUMMARY_CONSUMER_GROUP"
+it will update the redis with article id and summary.
+
+NEWS_ARTICLE_CONTENT_STRUCT
+{
+    "id": string,
+    "title": string,
+    "description": string,
+    "url": string,
+    "publication_date": string //"2025-03-24T11:08:11"
+    "source_name": string,
+    "category": [string],
+    "relevance_score": float,
+    "latitude": float,
+    "longitude": float,
+}
+finally it will push the data onto topic "RESPONSE_PREPARED" on same partition as REQUEST_RECIEVED topic for that request which is determined by partition_id.
+
+What happens if this service stop?
+    consumer rebalance will happen and another instance will pick the partitions and start processing from last committed offset.
+What happens if this service restart?
+    It will reinitialize its internal state and start consuming from the last committed offset as it is in normal consumer group.
+
+=============================
+
+Service Name: DUMMY_NEWS_QUERY_SERVICE
+This is a dummy service which will simulate the behavior of a real news query service.
+It will use stored procedure to fetch news article Ids from DB based on identified entities and user intent.
+
+APIs:
+- /api/v1/news/category?category=technology
+- /api/v1/news/search?q=Elon+Musk
+- /api/v1/news/nearby?lat=37.77&lon=-122.41
+- /api/v1/news/source?source=Reuters
+- /api/v1/news/score?min_score=0.8
+
+Request Body is as below
+{
+    "request_id" : string,
+                   "identified_entities" : [string],
+                                           "user_intent" : [string],
+                                                           "location":
+    {
+        "lat" : float,
+                "lon" : float
+    }
+}
+
+Response Body is as below{
+    "request_id" : string,
+    "article_ids" : [string]
+}
+
+What happens if this service stop
+    ? Dummy service will be unavailable.What happens if this service restart ? DUmmy service available
+
+                                                                                   == == == == == == == == == == == == == == ==
+
+                                                                                   Service Name
+                                                                             : News Ingestion Service
+                                                                                   This service will ingest news articles from news.json file,
+    prepare structure NEWS_ARTICLE_CONTENT_STRUCT and store it in Redis and DB using stored procedure.It will run as a one time job.
+
+        == == == == == == == == == == == == == == ==
+
+        Service Name
+    : Gateway Monitor Service
+          This service will monitor the health of External Gateway services by checking their heartbeats.Each External Gateway service will send a heartbeat event to Kafka topic "GATEWAY_HEARTBEAT_TOPIC" every 5 seconds with event structure GATEWAY_HEARTBEAT_EVENT_STRUCT
+{
+    "event_type" : string,
+                   "traceId" : string,
+                               "gateway_id" : string,
+                                              "timestamp" : UNIXTIME,
+                                                            "partition_id" : string
+}
+
+if any hearbeat is not recieved for more than 15 seconds for a particular gateway_id, it will push an event onto topic "GATEWAY_RESTART" with event structure
+GATEWAY_RESTART_EVENT_STRUCT
+    {
+        "traceId" : string,
+                    "event_type" : string,
+                                   "gateway_id" : string,
+                                                  "partition" : string,
+                                                                "restart_time" : UNIXTIME
+    }

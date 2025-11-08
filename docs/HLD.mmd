@@ -1,0 +1,68 @@
+graph TD
+    %% Define all major nodes
+    API(Web/Mobile Client)
+    GW[API Gateway: Poll Handler]
+    LLM[LLM Bridge Service]
+    RET_DBOWNER[Retrieval Service: DB Owner]
+    RANK[Ranking Service]
+    RESULT[Result Service]
+    KAFKA{Kafka Broker Topics}
+    REDIS((Cache & Task Store Redis))
+    DB[(News Database Postgres + PostGIS)]
+    EXT_LLM((External LLM API))
+    
+    %% 1. Request-Response Flow - Initial Request
+    API -->|1. POST /news Query| GW
+    GW -->|2. Returns 202 Accepted + taskId| API
+    
+    %% Polling Loop
+    API -->|3. GET /results/taskId| GW
+    GW -->|4. Check for Final Result/Status| REDIS
+    REDIS -->|5. Result Ready or Status Pending| GW
+    GW -->|6a. Final 200 JSON Response<br/>or 6b. 202 Accepted Status/Progress| API
+    
+    %% Note for adaptive polling
+    API -.->|Client adjusts polling interval<br/>e.g., *1.5x backoff on same status| API
+    
+    %% 2. Asynchronous Choreography Flow
+    GW -->|7. Pub: query.new| KAFKA
+    
+    %% Step 1: Extraction
+    KAFKA -.->|Listen: query.new| LLM
+    LLM <-->|7a. Read/Write Extraction Cache| REDIS
+    LLM <-->|7b. If Cache Miss Calls LLM Extraction| EXT_LLM
+    LLM -->|8. Pub: query.extracted| KAFKA
+    
+    %% Step 2: Retrieval
+    KAFKA -.->|Listen: query.extracted| RET_DBOWNER
+    RET_DBOWNER <-->|8a. Read/Write Query Cache| REDIS
+    RET_DBOWNER <-->|8b. If Cache Miss Read Data| DB
+    RET_DBOWNER -->|9. Pub: news.retrieved| KAFKA
+    
+    %% Step 3: Ranking
+    KAFKA -.->|Listen: news.retrieved| RANK
+    RANK -->|10. Pub: news.ranked| KAFKA
+    
+    %% Step 4: Summarization
+    KAFKA -.->|Listen: news.ranked| LLM
+    LLM <-->|10a. Read/Write Summarization Cache| REDIS
+    LLM <-->|10b. If Cache Miss Calls LLM Summarization| EXT_LLM
+    LLM -->|11. Pub: news.summarised| KAFKA
+    
+    %% Step 5: Final Result Caching
+    KAFKA -.->|Listen: news.summarised| RESULT
+    RESULT -->|12. SET Final JSON key taskId| REDIS
+    
+    %% Styling
+    classDef clientStyle fill:#e1f5ff,stroke:#0288d1,stroke-width:2px
+    classDef serviceStyle fill:#fff3e0,stroke:#f57c00,stroke-width:2px
+    classDef storageStyle fill:#f3e5f5,stroke:#7b1fa2,stroke-width:2px
+    classDef messagingStyle fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    
+    class API clientStyle
+    class GW,LLM,RET_DBOWNER,RANK,RESULT serviceStyle
+    class REDIS,DB storageStyle
+    class KAFKA messagingStyle
+    class EXT_LLM clientStyle
+
+https://excalidraw.com/#json=__3BKaMgxC3IGPbbIXgQK,gfn-QYnT3THE6uY276_A_w
